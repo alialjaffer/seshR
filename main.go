@@ -24,8 +24,11 @@ type sess struct {
 }
 
 func (s sess) cmd() []string {
-	if s.Tool == "claude" {
+	switch s.Tool {
+	case "claude":
 		return []string{"claude", "--resume", s.ID}
+	case "commandcode":
+		return []string{"commandcode", "-r", s.ID}
 	}
 	return []string{"opencode", "-s", s.ID}
 }
@@ -190,6 +193,127 @@ func opencode(home string, since time.Time, dir string) []sess {
 	return out
 }
 
+func commandcode(home string, since time.Time, dir string) []sess {
+	root := filepath.Join(home, ".commandcode/projects")
+	projs, _ := os.ReadDir(root)
+	var out []sess
+	for _, p := range projs {
+		if !p.IsDir() {
+			continue
+		}
+		pdir := filepath.Join(root, p.Name())
+		cwd := resolveSlug(p.Name())
+		files, _ := filepath.Glob(filepath.Join(pdir, "*.checkpoints.jsonl"))
+		for _, f := range files {
+			id := strings.TrimSuffix(filepath.Base(f), ".checkpoints.jsonl")
+			sdir := cwd
+			if t := ccTranscriptCwd(pdir, id); t != "" {
+				sdir = t
+			}
+			if dir != "" && sdir != dir {
+				continue
+			}
+			when := ccWhen(pdir, id)
+			if when.Before(since) {
+				continue
+			}
+			out = append(out, sess{"commandcode", id, sdir, ccTitle(pdir, id), "recent", when})
+		}
+	}
+	return out
+}
+
+// ccTranscriptCwd returns the directory recorded in the transcript. Print-mode
+// sessions have no transcript, so they rely on the project folder name.
+func ccTranscriptCwd(pdir, id string) string {
+	fh, err := os.Open(filepath.Join(pdir, id+".jsonl"))
+	if err != nil {
+		return ""
+	}
+	defer fh.Close()
+	var h struct{ Cwd string }
+	if json.NewDecoder(fh).Decode(&h) == nil {
+		return h.Cwd
+	}
+	return ""
+}
+
+// resolveSlug maps a project folder name back to a directory. Command Code
+// replaces "/" with "-", which collides with real dashes, so it walks the
+// filesystem and returns the first directory the name can spell. Entries are
+// matched case-insensitively because macOS filesystems usually are.
+func resolveSlug(slug string) string {
+	parts := strings.Split(slug, "-")
+	var walk func(i int, prefix string) string
+	walk = func(i int, prefix string) string {
+		if i == len(parts) {
+			return prefix
+		}
+		seg := parts[i]
+		for j := i + 1; j <= len(parts); j++ {
+			if j > i+1 {
+				seg += "-" + parts[j-1]
+			}
+			if p := matchDir(prefix, seg); p != "" {
+				if r := walk(j, p); r != "" {
+					return r
+				}
+			}
+		}
+		return ""
+	}
+	if p := walk(0, string(filepath.Separator)); p != "" {
+		return p
+	}
+	return string(filepath.Separator) + strings.Join(parts, string(filepath.Separator))
+}
+
+func matchDir(parent, name string) string {
+	ents, err := os.ReadDir(parent)
+	if err != nil {
+		return ""
+	}
+	for _, e := range ents {
+		if e.IsDir() && strings.EqualFold(e.Name(), name) {
+			return filepath.Join(parent, e.Name())
+		}
+	}
+	return ""
+}
+
+func ccWhen(pdir, id string) time.Time {
+	var t time.Time
+	for _, ext := range []string{".jsonl", ".checkpoints.jsonl", ".meta.json"} {
+		if fi, err := os.Stat(filepath.Join(pdir, id+ext)); err == nil && fi.ModTime().After(t) {
+			t = fi.ModTime()
+		}
+	}
+	return t
+}
+
+func ccTitle(pdir, id string) string {
+	if b, err := os.ReadFile(filepath.Join(pdir, id+".meta.json")); err == nil {
+		var m struct{ Title string }
+		if json.Unmarshal(b, &m) == nil && m.Title != "" {
+			return m.Title
+		}
+	}
+	fh, err := os.Open(filepath.Join(pdir, id+".checkpoints.jsonl"))
+	if err != nil {
+		return ""
+	}
+	defer fh.Close()
+	sc := bufio.NewScanner(fh)
+	sc.Buffer(make([]byte, 1<<20), 16<<20)
+	for sc.Scan() {
+		var e struct{ Prompt string }
+		if json.Unmarshal(sc.Bytes(), &e) == nil && e.Prompt != "" {
+			return e.Prompt
+		}
+	}
+	return ""
+}
+
 func main() {
 	win := flag.Duration("since", 24*time.Hour, "include recent (non-registry) sessions newer than this")
 	here := flag.Bool("here", false, "all sessions (any age) started in the current directory")
@@ -217,6 +341,7 @@ func main() {
 		since, dir = time.Time{}, cwd
 	}
 	all := append(claude(home, since, dir), opencode(home, since, dir)...)
+	all = append(all, commandcode(home, since, dir)...)
 	sort.Slice(all, func(i, j int) bool { return all[i].When.After(all[j].When) })
 
 	if flag.NArg() == 1 {
@@ -243,7 +368,7 @@ func main() {
 		if *here && filepath.Clean(s.Dir) != cwd {
 			continue
 		}
-		fmt.Printf("%2d  %-8s %-7s %-5s %s  %s\n", i+1, s.Tool, s.State, ago(s.When), strings.Replace(s.Dir, home, "~", 1), label(s))
+		fmt.Printf("%2d  %-11s %-7s %-5s %s  %s\n", i+1, s.Tool, s.State, ago(s.When), strings.Replace(s.Dir, home, "~", 1), label(s))
 	}
 }
 

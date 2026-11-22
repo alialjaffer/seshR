@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/alialjaffer/seshr/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/alialjaffer/seshr/actions/workflows/ci.yml)
 
-Lists your Claude Code and OpenCode sessions with their directories. Resume any of them from any directory.
+Lists your Claude Code, OpenCode, and Command Code sessions with their directories. Resume any of them from any directory.
 
 I lose all my terminal tabs when Ghostty crashes. This tells me what was open.
 
@@ -47,9 +47,10 @@ seshr
 ```
 
 ```
- 1  claude   crashed 13h   ~/azm-dev-x  SMTP failures in dev-x
- 2  claude   recent  14h   ~/gpu        AZM-OCR service deployment prep
- 3  opencode recent  5d    ~/fai        Remaining improvements in docs
+ 1  claude      crashed 13h   ~/azm-dev-x     SMTP failures in dev-x
+ 2  claude      recent  14h   ~/gpu           AZM-OCR service deployment prep
+ 3  opencode    recent  5d    ~/fai           Remaining improvements in docs
+ 4  commandcode recent  6d    ~/azm-catapult  Orchestrator Setup
 ```
 
 Resume session 2 in its own directory:
@@ -80,17 +81,19 @@ Numbers come from the `--here` list. Resume with the same flag: `seshr --here N`
 | `crashed` | Claude Code left a session file, but the process is gone. |
 | `recent` | No process record. The session was updated within `-since`. |
 
-OpenCode has no process record, so its sessions are always `recent`.
+OpenCode and Command Code have no process record, so their sessions are always `recent`.
 
 ## Where it reads
 
 - Claude Code: `~/.claude/sessions/*.json` and `~/.claude/projects/*/*.jsonl`.
 - OpenCode: `~/.local/share/opencode/opencode.db`, read-only.
+- Command Code: `~/.commandcode/projects/*/*.meta.json` and `*.checkpoints.jsonl`.
 
-The title is the AI title. If there is none, it is the last prompt.
+The title is the AI title. If there is none, it is the last prompt. Command Code uses its session title, then the first prompt.
 
 ## Limits
 
 - On Linux, a reused process ID can show a dead session as `open`.
 - Claude Code may delete stale session files on its own. The `recent` rows cover that case.
+- Command Code print-mode sessions record no directory. seshr rebuilds it from the project folder name, so a deleted directory may not resolve.
 - Windows is not supported.
