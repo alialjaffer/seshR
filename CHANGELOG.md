@@ -7,9 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-12
+
 ### Added
 
 - List and resume Command Code sessions from `~/.commandcode/projects`.
+- List and resume Pi sessions from `~/.pi/agent/sessions`.
+- Honor each tool's custom directory: `CLAUDE_CONFIG_DIR`, `XDG_DATA_HOME` and `OPENCODE_DB`, and Pi's `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR`, and `sessionDir` setting.
+
+### Fixed
+
+- Find OpenCode's database in the macOS data directory.
 
 ## [0.1.1] - 2026-11-17
 

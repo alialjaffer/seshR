@@ -1,7 +1,7 @@
 class Seshr < Formula
-  desc "List Claude Code and OpenCode sessions by directory and resume them"
+  desc "List Claude Code, OpenCode, Command Code, and Pi sessions and resume them"
   homepage "https://github.com/alialjaffer/seshr"
-  url "https://github.com/alialjaffer/seshr/archive/refs/tags/v0.1.0.tar.gz"
+  url "https://github.com/alialjaffer/seshr/archive/refs/tags/v0.2.0.tar.gz"
   sha256 "PLACEHOLDER"
   license "MIT"
   head "https://github.com/alialjaffer/seshr.git", branch: "main"

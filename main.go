@@ -9,6 +9,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -29,14 +31,53 @@ func (s sess) cmd() []string {
 		return []string{"claude", "--resume", s.ID}
 	case "commandcode":
 		return []string{"commandcode", "-r", s.ID}
+	case "pi":
+		return []string{"pi", "--session", s.ID}
 	}
 	return []string{"opencode", "-s", s.ID}
+}
+
+// resolvePath expands a leading "~" against home and resolves a relative path
+// from the current directory, as the tools do with their own settings.
+func resolvePath(home, p string) string {
+	switch {
+	case p == "":
+		return ""
+	case p == "~":
+		return home
+	case strings.HasPrefix(p, "~/"):
+		return filepath.Join(home, p[2:])
+	case filepath.IsAbs(p):
+		return p
+	}
+	cwd, _ := os.Getwd()
+	return filepath.Join(cwd, p)
+}
+
+// pathFromEnv returns the named environment variable as a path, or "" if unset.
+func pathFromEnv(home, name string) string {
+	return resolvePath(home, os.Getenv(name))
+}
+
+func fileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+// claudeDir returns Claude Code's data directory: CLAUDE_CONFIG_DIR if set,
+// else ~/.claude.
+func claudeDir(home string) string {
+	if d := pathFromEnv(home, "CLAUDE_CONFIG_DIR"); d != "" {
+		return d
+	}
+	return filepath.Join(home, ".claude")
 }
 
 func claude(home string, since time.Time, dir string) []sess {
 	var out []sess
 	seen := map[string]bool{}
-	files, _ := filepath.Glob(filepath.Join(home, ".claude/sessions/*.json"))
+	root := claudeDir(home)
+	files, _ := filepath.Glob(filepath.Join(root, "sessions/*.json"))
 	for _, f := range files {
 		b, _ := os.ReadFile(f)
 		var r struct {
@@ -58,14 +99,14 @@ func claude(home string, since time.Time, dir string) []sess {
 			t = r.StartedAt
 		}
 		seen[r.SessionID] = true
-		out = append(out, sess{"claude", r.SessionID, r.Cwd, titleOf(home, r.SessionID, r.Name), st, time.UnixMilli(t)})
+		out = append(out, sess{"claude", r.SessionID, r.Cwd, titleOf(root, r.SessionID, r.Name), st, time.UnixMilli(t)})
 	}
 	// Fallback in case Claude Code prunes stale registry files: recent transcripts.
 	proj := "*"
 	if dir != "" {
 		proj = projDir(dir)
 	}
-	jl, _ := filepath.Glob(filepath.Join(home, ".claude/projects", proj, "*.jsonl"))
+	jl, _ := filepath.Glob(filepath.Join(root, "projects", proj, "*.jsonl"))
 	for _, f := range jl {
 		id := strings.TrimSuffix(filepath.Base(f), ".jsonl")
 		fi, err := os.Stat(f)
@@ -81,8 +122,8 @@ func claude(home string, since time.Time, dir string) []sess {
 
 // titleOf returns the AI title, else the last prompt, else fallback. Both are
 // rewritten as the session grows, so the file tail is enough.
-func titleOf(home, id, fallback string) string {
-	files, _ := filepath.Glob(filepath.Join(home, ".claude/projects/*", id+".jsonl"))
+func titleOf(root, id, fallback string) string {
+	files, _ := filepath.Glob(filepath.Join(root, "projects/*", id+".jsonl"))
 	if len(files) == 0 {
 		return fallback
 	}
@@ -157,8 +198,63 @@ func transcriptCwd(f string) string {
 	return ""
 }
 
+// opencodeData returns OpenCode's data directory: $XDG_DATA_HOME/opencode,
+// else the platform default.
+func opencodeData(home string) string {
+	if d := pathFromEnv(home, "XDG_DATA_HOME"); d != "" {
+		return filepath.Join(d, "opencode")
+	}
+	if runtime.GOOS == "darwin" {
+		return filepath.Join(home, "Library/Application Support/opencode")
+	}
+	return filepath.Join(home, ".local/share/opencode")
+}
+
+// opencodeDataDirs lists the data directories to search, the current layout
+// first and older ones after it.
+func opencodeDataDirs(home string) []string {
+	var out []string
+	for _, d := range []string{
+		opencodeData(home),
+		filepath.Join(home, ".local/share/opencode"),
+		filepath.Join(home, ".opencode"),
+	} {
+		if !slices.Contains(out, d) {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// opencodeDBs lists the databases to read: OPENCODE_DB when set, else
+// opencode.db in every data directory that has one.
+func opencodeDBs(home string) []string {
+	if db := os.Getenv("OPENCODE_DB"); db != "" && db != ":memory:" {
+		switch {
+		case filepath.IsAbs(db), db == "~", strings.HasPrefix(db, "~/"):
+			return []string{resolvePath(home, db)}
+		}
+		// A relative value names a file inside the data directory.
+		return []string{filepath.Join(opencodeData(home), db)}
+	}
+	var out []string
+	for _, d := range opencodeDataDirs(home) {
+		if p := filepath.Join(d, "opencode.db"); fileExists(p) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 func opencode(home string, since time.Time, dir string) []sess {
-	p := filepath.Join(home, ".local/share/opencode/opencode.db")
+	var out []sess
+	for _, p := range opencodeDBs(home) {
+		out = append(out, opencodeSessions(p, since, dir)...)
+	}
+	return out
+}
+
+func opencodeSessions(p string, since time.Time, dir string) []sess {
 	if _, err := os.Stat(p); err != nil {
 		return nil
 	}
@@ -314,6 +410,133 @@ func ccTitle(pdir, id string) string {
 	return ""
 }
 
+const piChunk = 256 << 10
+
+type piEntry struct {
+	Type    string
+	ID      string
+	Cwd     string
+	Name    string
+	Message struct {
+		Role    string
+		Content json.RawMessage
+	}
+}
+
+// piRoot returns Pi's session root: PI_CODING_AGENT_SESSION_DIR, else the
+// sessionDir setting, else sessions inside the agent directory, which
+// PI_CODING_AGENT_DIR can move.
+func piRoot(home string) string {
+	agent := filepath.Join(home, ".pi/agent")
+	if d := pathFromEnv(home, "PI_CODING_AGENT_DIR"); d != "" {
+		agent = d
+	}
+	if d := pathFromEnv(home, "PI_CODING_AGENT_SESSION_DIR"); d != "" {
+		return d
+	}
+	if d := resolvePath(home, piSessionDir(agent)); d != "" {
+		return d
+	}
+	return filepath.Join(agent, "sessions")
+}
+
+// piSessionDir returns the sessionDir setting from Pi's global settings. Pi
+// also reads it per project, which seshr cannot know before it scans.
+func piSessionDir(agent string) string {
+	b, err := os.ReadFile(filepath.Join(agent, "settings.json"))
+	if err != nil {
+		return ""
+	}
+	var s struct {
+		SessionDir string `json:"sessionDir"`
+	}
+	if json.Unmarshal(b, &s) != nil {
+		return ""
+	}
+	return s.SessionDir
+}
+
+// pi reads Pi sessions. The folder name encodes the working directory
+// lossily, so the header line supplies both the ID and the directory.
+func pi(home string, since time.Time, dir string) []sess {
+	files, _ := filepath.Glob(filepath.Join(piRoot(home), "*/*.jsonl"))
+	var out []sess
+	for _, f := range files {
+		fi, err := os.Stat(f)
+		if err != nil || fi.ModTime().Before(since) {
+			continue
+		}
+		id, cwd, name, ok := piInfo(f)
+		if !ok || (dir != "" && cwd != dir) {
+			continue
+		}
+		out = append(out, sess{"pi", id, cwd, name, "recent", fi.ModTime()})
+	}
+	return out
+}
+
+// piInfo reads a session's header, its latest name, and its first user prompt.
+// A name is rewritten as the session grows, so the tail carries it; the header
+// and the first prompt sit at the start.
+func piInfo(path string) (id, cwd, name string, ok bool) {
+	fh, err := os.Open(path)
+	if err != nil {
+		return "", "", "", false
+	}
+	defer fh.Close()
+	size := fileSize(fh)
+	offs := []int64{0}
+	if size > piChunk {
+		offs = append(offs, size-piChunk)
+	}
+	var first string
+	for _, off := range offs {
+		buf := make([]byte, min(piChunk, size-off))
+		n, _ := fh.ReadAt(buf, off)
+		for _, line := range strings.Split(string(buf[:n]), "\n") {
+			var e piEntry
+			if json.Unmarshal([]byte(line), &e) != nil {
+				continue
+			}
+			switch e.Type {
+			case "session":
+				id, cwd = e.ID, e.Cwd
+			case "session_info":
+				name = strings.TrimSpace(e.Name)
+			case "message":
+				if first == "" && e.Message.Role == "user" {
+					first = piText(e.Message.Content)
+				}
+			}
+		}
+	}
+	if id == "" || cwd == "" {
+		return "", "", "", false
+	}
+	if name == "" {
+		name = first
+	}
+	return id, cwd, name, true
+}
+
+// piText joins the text of a user message, whose content is a string or a list
+// of typed blocks that also carries images.
+func piText(raw json.RawMessage) string {
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var blocks []struct{ Type, Text string }
+	json.Unmarshal(raw, &blocks)
+	var parts []string
+	for _, b := range blocks {
+		if b.Type == "text" && b.Text != "" {
+			parts = append(parts, b.Text)
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
 func main() {
 	win := flag.Duration("since", 24*time.Hour, "include recent (non-registry) sessions newer than this")
 	here := flag.Bool("here", false, "all sessions (any age) started in the current directory")
@@ -342,6 +565,7 @@ func main() {
 	}
 	all := append(claude(home, since, dir), opencode(home, since, dir)...)
 	all = append(all, commandcode(home, since, dir)...)
+	all = append(all, pi(home, since, dir)...)
 	sort.Slice(all, func(i, j int) bool { return all[i].When.After(all[j].When) })
 
 	if flag.NArg() == 1 {
