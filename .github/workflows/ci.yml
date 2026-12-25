@@ -25,7 +25,7 @@ jobs:
 
       - name: Verify dependencies (go mod tidy)
         run: |
-          go mod tidy && echo "Go is tidy"
+          go mod tidy -diff
 
       - name: Build package
         run: go build ./...

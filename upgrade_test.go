@@ -1,6 +1,16 @@
 package main
 
-import "testing"
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+)
 
 func TestIsNewer(t *testing.T) {
 	for _, c := range []struct {
@@ -16,5 +26,78 @@ func TestIsNewer(t *testing.T) {
 		if got := isNewer(c.a, c.b); got != c.want {
 			t.Errorf("isNewer(%q, %q) = %v, want %v", c.a, c.b, got, c.want)
 		}
+	}
+}
+
+func serveRelease(t *testing.T, asset []byte, sums string) {
+	t.Helper()
+	tag := "/v1.0.0/"
+	mux := http.NewServeMux()
+	mux.HandleFunc(tag+"seshr-"+runtime.GOOS+"-"+runtime.GOARCH, func(w http.ResponseWriter, r *http.Request) {
+		w.Write(asset)
+	})
+	mux.HandleFunc(tag+"checksums.txt", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, sums)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	prev := downloadURL
+	downloadURL = srv.URL
+	t.Cleanup(func() { downloadURL = prev })
+}
+
+func sumLine(name string, body []byte) string {
+	h := sha256.Sum256(body)
+	return hex.EncodeToString(h[:]) + "  " + name + "\n"
+}
+
+func TestDownloadAndReplace(t *testing.T) {
+	asset := "seshr-" + runtime.GOOS + "-" + runtime.GOARCH
+	body := []byte("new binary")
+	for _, c := range []struct {
+		name, sums string
+		wantErr    bool
+	}{
+		{"matching checksum installs", sumLine(asset, body), false},
+		{"checksum mismatch refuses", sumLine(asset, []byte("other")), true},
+		{"missing asset line refuses", sumLine("seshr-plan9-mips", body), true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			serveRelease(t, body, c.sums)
+			dir := t.TempDir()
+			exe := filepath.Join(dir, "seshr")
+			if err := os.WriteFile(exe, []byte("old binary"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			err := downloadAndReplace("v1.0.0", exe)
+			if (err != nil) != c.wantErr {
+				t.Fatalf("downloadAndReplace() error = %v, want error %v", err, c.wantErr)
+			}
+			got, err := os.ReadFile(exe)
+			if err != nil {
+				t.Fatal(err)
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 1 {
+				t.Errorf("dir has %d entries, want only the target", len(entries))
+			}
+			if c.wantErr {
+				if string(got) != "old binary" {
+					t.Errorf("target = %q after refused install, want it untouched", got)
+				}
+				return
+			}
+			fi, err := os.Stat(exe)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != string(body) || fi.Mode().Perm() != 0o755 {
+				t.Errorf("target = %q mode %v, want new binary mode 0755", got, fi.Mode().Perm())
+			}
+		})
 	}
 }
