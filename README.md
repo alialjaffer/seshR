@@ -1,10 +1,20 @@
-# seshR
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo/dark.png">
+    <img src="docs/logo/light.png" alt="seshR" width="660">
+  </picture>
+</h1>
 
 [![CI](https://github.com/alialjaffer/seshr/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/alialjaffer/seshr/actions/workflows/ci.yml)
 
 Lists your Claude Code, OpenCode, Command Code, and Pi sessions with their directories. Resume any of them from any directory.
 
 I lose all my terminal tabs when Ghostty crashes. This tells me what was open.
+
+
+![Find the sessions a crash closed](docs/screenshots/overview.webp)
+
+*The picture uses made-up data.*
 
 ## Install
 
