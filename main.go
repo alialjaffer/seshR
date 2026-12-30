@@ -90,6 +90,9 @@ func claude(home string, since time.Time, dir string) []sess {
 		if json.Unmarshal(b, &r) != nil || r.SessionID == "" {
 			continue
 		}
+		if dir != "" && r.Cwd != dir {
+			continue
+		}
 		st := "crashed"
 		if alive(r.PID, time.UnixMilli(r.StartedAt)) {
 			st = "open"
@@ -566,6 +569,7 @@ func main() {
 	all := append(claude(home, since, dir), opencode(home, since, dir)...)
 	all = append(all, commandcode(home, since, dir)...)
 	all = append(all, pi(home, since, dir)...)
+	all = onlyDir(all, dir)
 	sort.Slice(all, func(i, j int) bool { return all[i].When.After(all[j].When) })
 
 	if flag.NArg() == 1 {
@@ -589,16 +593,46 @@ func main() {
 	}
 
 	for i, s := range all {
-		if *here && filepath.Clean(s.Dir) != cwd {
-			continue
-		}
-		fmt.Printf("%2d  %-11s %-7s %-5s %s  %s\n", i+1, s.Tool, s.State, ago(s.When), strings.Replace(s.Dir, home, "~", 1), label(s))
+		fmt.Printf("%2d  %-11s %-7s %-5s %s  %s\n", i+1, s.Tool, s.State, ago(s.When), shortenDir(s.Dir, home), label(s))
 	}
+}
+
+// onlyDir keeps sessions started in dir, preserving order. An empty dir
+// returns all unchanged. Filtering happens before numbering, so the
+// printed numbers and the resume indices always agree.
+func onlyDir(all []sess, dir string) []sess {
+	if dir == "" {
+		return all
+	}
+	var out []sess
+	for _, s := range all {
+		if filepath.Clean(s.Dir) == dir {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// shortenDir replaces a leading home prefix with "~". Only a prefix on a
+// path boundary counts: "/Users/alice" is not inside home "/Users/al".
+func shortenDir(dir, home string) string {
+	if home != "" {
+		if dir == home {
+			return "~"
+		}
+		if strings.HasPrefix(dir, home+string(filepath.Separator)) {
+			return "~" + dir[len(home):]
+		}
+	}
+	return dir
 }
 
 func label(s sess) string {
 	if s.Name == "" {
-		return s.ID[:8]
+		if r := []rune(s.ID); len(r) > 8 {
+			return string(r[:8])
+		}
+		return s.ID
 	}
 	n := strings.Join(strings.Fields(s.Name), " ")
 	if r := []rune(n); len(r) > 70 {

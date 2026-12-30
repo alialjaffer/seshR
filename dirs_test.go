@@ -139,6 +139,71 @@ func TestClaudeUsesConfigDir(t *testing.T) {
 	}
 }
 
+func TestClaudeFiltersByDir(t *testing.T) {
+	home := t.TempDir()
+	cfg := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", cfg)
+
+	sessions := filepath.Join(cfg, "sessions")
+	if err := os.MkdirAll(sessions, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writePiSession(t, sessions, "sess-here.json", `{"PID":999999,"sessionId":"sess-here","cwd":"/work/app","name":"here"}`)
+	writePiSession(t, sessions, "sess-elsewhere.json", `{"PID":999999,"sessionId":"sess-elsewhere","cwd":"/work/other","name":"elsewhere"}`)
+
+	got := claude(home, time.Now().Add(-time.Hour), "/work/app")
+	if len(got) != 1 || got[0].ID != "sess-here" {
+		t.Errorf("claude() with dir = %+v, want only sess-here", got)
+	}
+	if got := claude(home, time.Now().Add(-time.Hour), ""); len(got) != 2 {
+		t.Errorf("claude() without dir = %d sessions, want 2", len(got))
+	}
+}
+
+func TestOnlyDir(t *testing.T) {
+	all := []sess{
+		{Tool: "claude", ID: "a", Dir: "/work/other"},
+		{Tool: "pi", ID: "b", Dir: "/work/app"},
+		{Tool: "opencode", ID: "c", Dir: "/work/app/"},
+		{Tool: "claude", ID: "d", Dir: "/work/app2"},
+	}
+	got := onlyDir(all, "/work/app")
+	if len(got) != 2 || got[0].ID != "b" || got[1].ID != "c" {
+		t.Errorf("onlyDir() = %+v, want b and c in order", got)
+	}
+	if got := onlyDir(all, ""); len(got) != len(all) {
+		t.Errorf("onlyDir() with empty dir = %d sessions, want %d", len(got), len(all))
+	}
+}
+
+func TestShortenDir(t *testing.T) {
+	for _, c := range []struct{ dir, home, want string }{
+		{"/Users/al", "/Users/al", "~"},
+		{"/Users/al/proj", "/Users/al", "~/proj"},
+		{"/Users/alice", "/Users/al", "/Users/alice"},
+		{"/tmp/Users/al/proj", "/Users/al", "/tmp/Users/al/proj"},
+		{"/work/app", "", "/work/app"},
+		{"/work/app", "/Users/al", "/work/app"},
+	} {
+		if got := shortenDir(c.dir, c.home); got != c.want {
+			t.Errorf("shortenDir(%q, %q) = %q, want %q", c.dir, c.home, got, c.want)
+		}
+	}
+}
+
+func TestLabelShortID(t *testing.T) {
+	for _, c := range []struct{ id, want string }{
+		{"abc", "abc"},
+		{"", ""},
+		{"0123456789abcdef", "01234567"},
+		{"ééééééééé", "éééééééé"},
+	} {
+		if got := label(sess{ID: c.id}); got != c.want {
+			t.Errorf("label(ID=%q) = %q, want %q", c.id, got, c.want)
+		}
+	}
+}
+
 func TestPiUsesSessionDir(t *testing.T) {
 	home := t.TempDir()
 	root := filepath.Join(t.TempDir(), "pi-sessions")

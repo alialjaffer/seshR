@@ -96,37 +96,117 @@ func latestTag() (string, error) {
 	return r.TagName, nil
 }
 
+// isNewer reports whether version a is newer than b, following semver:
+// numeric core parts compare numerically, and a release outranks its
+// prereleases (1.0.0 > 1.0.0-rc.1 > 1.0.0-alpha).
 func isNewer(a, b string) bool {
-	pa, pb := versionParts(a), versionParts(b)
-	if pa == nil || pb == nil {
+	va, okA := parseVersion(a)
+	vb, okB := parseVersion(b)
+	if !okA || !okB {
 		return false
 	}
-	for i := 0; i < len(pa) || i < len(pb); i++ {
+	for i := 0; i < len(va.parts) || i < len(vb.parts); i++ {
 		var x, y int
-		if i < len(pa) {
-			x = pa[i]
+		if i < len(va.parts) {
+			x = va.parts[i]
 		}
-		if i < len(pb) {
-			y = pb[i]
+		if i < len(vb.parts) {
+			y = vb.parts[i]
 		}
 		if x != y {
 			return x > y
 		}
 	}
+	switch {
+	case !va.hasPre && !vb.hasPre:
+		return false
+	case !va.hasPre:
+		return true
+	case !vb.hasPre:
+		return false
+	}
+	for i := 0; i < len(va.pre) || i < len(vb.pre); i++ {
+		if i >= len(va.pre) {
+			return false // shorter prerelease is older
+		}
+		if i >= len(vb.pre) {
+			return true
+		}
+		if c := comparePreID(va.pre[i], vb.pre[i]); c != 0 {
+			return c > 0
+		}
+	}
 	return false
 }
 
-func versionParts(v string) []int {
-	core, _, _ := strings.Cut(strings.TrimPrefix(v, "v"), "-")
+type semverVersion struct {
+	parts  []int
+	pre    []string
+	hasPre bool
+}
+
+func parseVersion(v string) (semverVersion, bool) {
+	v = strings.TrimPrefix(v, "v")
+	if i := strings.Index(v, "+"); i >= 0 {
+		v = v[:i]
+	}
+	core, pre, hasPre := strings.Cut(v, "-")
+	if core == "" || (hasPre && pre == "") {
+		return semverVersion{}, false
+	}
 	var parts []int
 	for _, s := range strings.Split(core, ".") {
 		n, err := strconv.Atoi(s)
-		if err != nil {
-			return nil
+		if err != nil || n < 0 {
+			return semverVersion{}, false
 		}
 		parts = append(parts, n)
 	}
-	return parts
+	var preIDs []string
+	if hasPre {
+		preIDs = strings.Split(pre, ".")
+		for _, id := range preIDs {
+			if id == "" {
+				return semverVersion{}, false
+			}
+		}
+	}
+	return semverVersion{parts: parts, pre: preIDs, hasPre: hasPre}, true
+}
+
+func comparePreID(a, b string) int {
+	an, bn := isNumeric(a), isNumeric(b)
+	switch {
+	case an && bn:
+		// Compare by magnitude without overflow: strip leading zeros,
+		// the longer digit string wins, else lexicographic.
+		a, b = strings.TrimLeft(a, "0"), strings.TrimLeft(b, "0")
+		if len(a) != len(b) {
+			if len(a) < len(b) {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a, b)
+	case an:
+		return -1 // numeric identifiers sort before alphanumeric ones
+	case bn:
+		return 1
+	default:
+		return strings.Compare(a, b)
+	}
+}
+
+func isNumeric(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func downloadAndReplace(tag, exe string) error {

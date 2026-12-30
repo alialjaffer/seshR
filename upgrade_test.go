@@ -19,9 +19,25 @@ func TestIsNewer(t *testing.T) {
 	}{
 		{"0.2.0", "0.1.9", true},
 		{"0.1.0", "0.1.0", false},
-		{"0.1.0", "0.1.0-dev", false},
+		{"0.1.0", "0.1.0-dev", true},
+		{"0.1.0-dev", "0.1.0", false},
+		{"0.1.0-dev", "0.1.0-dev", false},
 		{"1.0", "0.9.9", true},
+		{"v1.2.0", "1.1.9", true},
+		{"1.0.0-alpha", "1.0.0-alpha.1", false},
+		{"1.0.0-alpha.1", "1.0.0-alpha", true},
+		{"1.0.0-alpha.1", "1.0.0-alpha.beta", false},
+		{"1.0.0-alpha.beta", "1.0.0-beta", false},
+		{"1.0.0-beta", "1.0.0", false},
+		{"1.0.0", "1.0.0-beta", true},
+		{"1.0.0-1", "1.0.0-alpha", false},
+		{"1.0.0-alpha", "1.0.0-1", true},
+		{"1.0.0-2", "1.0.0-10", false},
+		{"1.0.0-10", "1.0.0-2", true},
 		{"bad", "0.1.0", false},
+		{"0.1.0", "bad", false},
+		{"0.1.0-", "0.1.0", false},
+		{"", "0.1.0", false},
 	} {
 		if got := isNewer(c.a, c.b); got != c.want {
 			t.Errorf("isNewer(%q, %q) = %v, want %v", c.a, c.b, got, c.want)
