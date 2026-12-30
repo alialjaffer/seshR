@@ -59,9 +59,9 @@ seshr
 ```
  1  claude      crashed 13h   ~/azm-dev-x     SMTP failures in dev-x
  2  claude      recent  14h   ~/gpu           AZM-OCR service deployment prep
- 3  pi          recent  2d    ~/seshr         Add Pi harness support
- 4  opencode    recent  5d    ~/fai           Remaining improvements in docs
- 5  commandcode recent  6d    ~/azm-catapult  Orchestrator Setup
+ 3  pi          old     2d    ~/seshr         Add Pi harness support
+ 4  opencode    old     5d    ~/fai           Remaining improvements in docs
+ 5  commandcode old     6d    ~/azm-catapult  Orchestrator Setup
 ```
 
 Resume session 2 in its own directory:
@@ -76,7 +76,9 @@ Change how far back "recent" sessions go (default 24h):
 seshr -since 72h
 ```
 
-List every session started in the current directory, current and past (ignores `-since`):
+Add `-debug` to log skipped sessions and read errors to stderr (off by default).
+
+List every session started in the current directory, current and past (any age; `-since` still sets the `recent`/`old` cutoff):
 
 ```sh
 seshr --here
@@ -91,8 +93,9 @@ Numbers come from the `--here` list. Resume with the same flag: `seshr --here N`
 | `open` | The Claude Code process is still running. |
 | `crashed` | Claude Code left a session file, but the process is gone. |
 | `recent` | No process record. The session was updated within `-since`. |
+| `old` | No process record, older than `-since`, shown only with `--here`. |
 
-OpenCode, Command Code, and Pi have no process record, so their sessions are always `recent`.
+OpenCode, Command Code, and Pi have no process record, so their sessions are `recent` within `-since`, else `old`.
 
 ## Where it reads
 
@@ -107,7 +110,6 @@ The title is the AI title. If there is none, it is the last prompt. Command Code
 
 ## Limits
 
-- On Linux, a reused process ID can show a dead session as `open`.
 - Claude Code may delete stale session files on its own. The `recent` rows cover that case.
 - Command Code print-mode sessions record no directory. seshr rebuilds it from the project folder name, so a deleted directory may not resolve.
 - A `sessionDir` set in a project's `.pi/settings.json` is not seen; only the global setting and the environment variables are.

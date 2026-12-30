@@ -28,6 +28,8 @@ var (
 	releasesAPI = "https://api.github.com/repos/" + repo + "/releases/latest"
 	downloadURL = "https://github.com/" + repo + "/releases/download"
 	httpClient  = &http.Client{Timeout: 2 * time.Minute}
+
+	maxResponseBytes int64 = 64 << 20
 )
 
 func upgrade(args []string) error {
@@ -257,5 +259,12 @@ func httpGet(url string) ([]byte, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("GET %s: %s", url, resp.Status)
 	}
-	return io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > maxResponseBytes {
+		return nil, fmt.Errorf("GET %s: response exceeds %d bytes", url, maxResponseBytes)
+	}
+	return body, nil
 }

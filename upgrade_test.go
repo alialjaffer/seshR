@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -115,5 +116,35 @@ func TestDownloadAndReplace(t *testing.T) {
 				t.Errorf("target = %q mode %v, want new binary mode 0755", got, fi.Mode().Perm())
 			}
 		})
+	}
+}
+
+func TestHTTPGetResponseLimit(t *testing.T) {
+	prev := maxResponseBytes
+	maxResponseBytes = 16
+	t.Cleanup(func() { maxResponseBytes = prev })
+
+	serve := func(body string) string {
+		t.Helper()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			io.WriteString(w, body)
+		}))
+		t.Cleanup(srv.Close)
+		return srv.URL
+	}
+
+	oversized := serve("0123456789abcdef!")
+	if _, err := httpGet(oversized); err == nil {
+		t.Errorf("httpGet(%s) succeeded, want error for oversized response", oversized)
+	}
+
+	exactBody := "0123456789abcdef"
+	exact := serve(exactBody)
+	got, err := httpGet(exact)
+	if err != nil {
+		t.Fatalf("httpGet(%s) failed at exact limit: %v", exact, err)
+	}
+	if string(got) != exactBody {
+		t.Errorf("httpGet body = %q, want %q", got, exactBody)
 	}
 }

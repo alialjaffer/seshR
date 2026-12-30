@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,9 +18,18 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	_ "modernc.org/sqlite"
 )
+
+var debugEnabled bool
+
+func logDebug(format string, args ...any) {
+	if debugEnabled {
+		fmt.Fprintf(os.Stderr, "seshr: "+format+"\n", args...)
+	}
+}
 
 type sess struct {
 	Tool, ID, Dir, Name, State string
@@ -77,9 +88,16 @@ func claude(home string, since time.Time, dir string) []sess {
 	var out []sess
 	seen := map[string]bool{}
 	root := claudeDir(home)
-	files, _ := filepath.Glob(filepath.Join(root, "sessions/*.json"))
+	files, err := filepath.Glob(filepath.Join(root, "sessions/*.json"))
+	if err != nil {
+		logDebug("claude registry glob %s: %v", root, err)
+	}
 	for _, f := range files {
-		b, _ := os.ReadFile(f)
+		b, err := os.ReadFile(f)
+		if err != nil {
+			logDebug("claude registry read %s: %v", f, err)
+			continue
+		}
 		var r struct {
 			PID       int
 			SessionID string `json:"sessionId"`
@@ -87,10 +105,14 @@ func claude(home string, since time.Time, dir string) []sess {
 			StartedAt int64 `json:"startedAt"`
 			UpdatedAt int64 `json:"updatedAt"`
 		}
-		if json.Unmarshal(b, &r) != nil || r.SessionID == "" {
+		if err := json.Unmarshal(b, &r); err != nil {
+			logDebug("claude registry unmarshal %s: %v", f, err)
 			continue
 		}
-		if dir != "" && r.Cwd != dir {
+		if r.SessionID == "" {
+			continue
+		}
+		if dir != "" && !sameDir(r.Cwd, dir) {
 			continue
 		}
 		st := "crashed"
@@ -109,11 +131,21 @@ func claude(home string, since time.Time, dir string) []sess {
 	if dir != "" {
 		proj = projDir(dir)
 	}
-	jl, _ := filepath.Glob(filepath.Join(root, "projects", proj, "*.jsonl"))
+	jl, err := filepath.Glob(filepath.Join(root, "projects", proj, "*.jsonl"))
+	if err != nil {
+		logDebug("claude transcript glob %s: %v", root, err)
+	}
 	for _, f := range jl {
 		id := strings.TrimSuffix(filepath.Base(f), ".jsonl")
+		if seen[id] {
+			continue
+		}
 		fi, err := os.Stat(f)
-		if seen[id] || err != nil || fi.ModTime().Before(since) {
+		if err != nil {
+			logDebug("claude transcript stat %s: %v", f, err)
+			continue
+		}
+		if fi.ModTime().Before(since) {
 			continue
 		}
 		if cwd := transcriptCwd(f); cwd != "" {
@@ -126,7 +158,10 @@ func claude(home string, since time.Time, dir string) []sess {
 // titleOf returns the AI title, else the last prompt, else fallback. Both are
 // rewritten as the session grows, so the file tail is enough.
 func titleOf(root, id, fallback string) string {
-	files, _ := filepath.Glob(filepath.Join(root, "projects/*", id+".jsonl"))
+	files, err := filepath.Glob(filepath.Join(root, "projects/*", id+".jsonl"))
+	if err != nil {
+		logDebug("title glob %s: %v", id, err)
+	}
 	if len(files) == 0 {
 		return fallback
 	}
@@ -147,23 +182,29 @@ func projDir(dir string) string {
 func titleIn(path, fallback string) string {
 	fh, err := os.Open(path)
 	if err != nil {
+		logDebug("title open %s: %v", path, err)
 		return fallback
 	}
 	defer fh.Close()
 	const tail = 256 << 10
 	buf := make([]byte, tail)
-	n, _ := fh.ReadAt(buf, max(0, fileSize(fh)-tail))
+	n, err := fh.ReadAt(buf, max(0, fileSize(fh)-tail))
+	if err != nil && err != io.EOF {
+		logDebug("title read %s: %v", path, err)
+	}
 	var title, prompt string
 	for _, l := range strings.Split(string(buf[:n]), "\n") {
 		var e struct{ AiTitle, LastPrompt string }
 		if strings.HasPrefix(l, `{"type":"ai-title"`) || strings.HasPrefix(l, `{"type":"last-prompt"`) {
-			if json.Unmarshal([]byte(l), &e) == nil {
-				if e.AiTitle != "" {
-					title = e.AiTitle
-				}
-				if e.LastPrompt != "" {
-					prompt = e.LastPrompt
-				}
+			if err := json.Unmarshal([]byte(l), &e); err != nil {
+				logDebug("title unmarshal %s: %v", path, err)
+				continue
+			}
+			if e.AiTitle != "" {
+				title = e.AiTitle
+			}
+			if e.LastPrompt != "" {
+				prompt = e.LastPrompt
 			}
 		}
 	}
@@ -187,6 +228,7 @@ func fileSize(f *os.File) int64 {
 func transcriptCwd(f string) string {
 	fh, err := os.Open(f)
 	if err != nil {
+		logDebug("transcript open %s: %v", f, err)
 		return ""
 	}
 	defer fh.Close()
@@ -197,6 +239,9 @@ func transcriptCwd(f string) string {
 		if json.Unmarshal(sc.Bytes(), &l) == nil && l.Cwd != "" {
 			return l.Cwd
 		}
+	}
+	if err := sc.Err(); err != nil {
+		logDebug("transcript scan %s: %v", f, err)
 	}
 	return ""
 }
@@ -254,47 +299,74 @@ func opencode(home string, since time.Time, dir string) []sess {
 	for _, p := range opencodeDBs(home) {
 		out = append(out, opencodeSessions(p, since, dir)...)
 	}
+	return dedupSessions(out)
+}
+
+func dedupSessions(all []sess) []sess {
+	seen := map[string]bool{}
+	var out []sess
+	for _, s := range all {
+		k := s.Tool + "\x00" + s.ID
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, s)
+	}
 	return out
 }
 
 func opencodeSessions(p string, since time.Time, dir string) []sess {
 	if _, err := os.Stat(p); err != nil {
+		logDebug("opencode stat %s: %v", p, err)
 		return nil
 	}
 	db, err := sql.Open("sqlite", "file:"+p+"?mode=ro&_pragma=busy_timeout(2000)")
 	if err != nil {
+		logDebug("opencode open %s: %v", p, err)
 		return nil
 	}
 	defer db.Close()
 	// OpenCode 2.x renamed the table; older installs still use "session".
 	tbl := "session"
 	var n int
-	if db.QueryRow("select count(*) from sqlite_master where type='table' and name='session_v2'").Scan(&n) == nil && n > 0 {
+	if err := db.QueryRow("select count(*) from sqlite_master where type='table' and name='session_v2'").Scan(&n); err != nil {
+		logDebug("opencode table check %s: %v", p, err)
+	} else if n > 0 {
 		tbl = "session_v2"
 	}
-	q, args := "select id, directory, coalesce(title, ''), time_updated from "+tbl+" where parent_id is null and time_archived is null and time_updated > ?", []any{since.UnixMilli()}
-	if dir != "" {
-		q, args = q+" and directory = ?", append(args, dir)
-	}
+	q, args := "select id, directory, coalesce(title, ''), time_updated from "+tbl+" where parent_id is null and time_archived is null and time_updated >= ?", []any{since.UnixMilli()}
 	rows, err := db.Query(q, args...)
 	if err != nil {
+		logDebug("opencode query %s: %v", p, err)
 		return nil
 	}
 	defer rows.Close()
 	var out []sess
 	for rows.Next() {
-		var id, dir, title string
+		var id, sdir, title string
 		var t int64
-		if rows.Scan(&id, &dir, &title, &t) == nil {
-			out = append(out, sess{"opencode", id, dir, title, "recent", time.UnixMilli(t)})
+		if err := rows.Scan(&id, &sdir, &title, &t); err != nil {
+			logDebug("opencode scan %s: %v", p, err)
+			continue
 		}
+		if dir != "" && !sameDir(sdir, dir) {
+			continue
+		}
+		out = append(out, sess{"opencode", id, sdir, title, "recent", time.UnixMilli(t)})
+	}
+	if err := rows.Err(); err != nil {
+		logDebug("opencode rows %s: %v", p, err)
 	}
 	return out
 }
 
 func commandcode(home string, since time.Time, dir string) []sess {
 	root := filepath.Join(home, ".commandcode/projects")
-	projs, _ := os.ReadDir(root)
+	projs, err := os.ReadDir(root)
+	if err != nil {
+		logDebug("commandcode readdir %s: %v", root, err)
+	}
 	var out []sess
 	for _, p := range projs {
 		if !p.IsDir() {
@@ -302,14 +374,17 @@ func commandcode(home string, since time.Time, dir string) []sess {
 		}
 		pdir := filepath.Join(root, p.Name())
 		cwd := resolveSlug(p.Name())
-		files, _ := filepath.Glob(filepath.Join(pdir, "*.checkpoints.jsonl"))
+		files, err := filepath.Glob(filepath.Join(pdir, "*.checkpoints.jsonl"))
+		if err != nil {
+			logDebug("commandcode glob %s: %v", pdir, err)
+		}
 		for _, f := range files {
 			id := strings.TrimSuffix(filepath.Base(f), ".checkpoints.jsonl")
 			sdir := cwd
 			if t := ccTranscriptCwd(pdir, id); t != "" {
 				sdir = t
 			}
-			if dir != "" && sdir != dir {
+			if dir != "" && !sameDir(sdir, dir) {
 				continue
 			}
 			when := ccWhen(pdir, id)
@@ -325,16 +400,19 @@ func commandcode(home string, since time.Time, dir string) []sess {
 // ccTranscriptCwd returns the directory recorded in the transcript. Print-mode
 // sessions have no transcript, so they rely on the project folder name.
 func ccTranscriptCwd(pdir, id string) string {
-	fh, err := os.Open(filepath.Join(pdir, id+".jsonl"))
+	path := filepath.Join(pdir, id+".jsonl")
+	fh, err := os.Open(path)
 	if err != nil {
+		logDebug("commandcode transcript open %s: %v", path, err)
 		return ""
 	}
 	defer fh.Close()
 	var h struct{ Cwd string }
-	if json.NewDecoder(fh).Decode(&h) == nil {
-		return h.Cwd
+	if err := json.NewDecoder(fh).Decode(&h); err != nil {
+		logDebug("commandcode transcript decode %s: %v", path, err)
+		return ""
 	}
-	return ""
+	return h.Cwd
 }
 
 // resolveSlug maps a project folder name back to a directory. Command Code
@@ -383,7 +461,13 @@ func matchDir(parent, name string) string {
 func ccWhen(pdir, id string) time.Time {
 	var t time.Time
 	for _, ext := range []string{".jsonl", ".checkpoints.jsonl", ".meta.json"} {
-		if fi, err := os.Stat(filepath.Join(pdir, id+ext)); err == nil && fi.ModTime().After(t) {
+		p := filepath.Join(pdir, id+ext)
+		fi, err := os.Stat(p)
+		if err != nil {
+			logDebug("commandcode stat %s: %v", p, err)
+			continue
+		}
+		if fi.ModTime().After(t) {
 			t = fi.ModTime()
 		}
 	}
@@ -391,14 +475,22 @@ func ccWhen(pdir, id string) time.Time {
 }
 
 func ccTitle(pdir, id string) string {
-	if b, err := os.ReadFile(filepath.Join(pdir, id+".meta.json")); err == nil {
+	meta := filepath.Join(pdir, id+".meta.json")
+	b, err := os.ReadFile(meta)
+	if err != nil {
+		logDebug("commandcode meta read %s: %v", meta, err)
+	} else {
 		var m struct{ Title string }
-		if json.Unmarshal(b, &m) == nil && m.Title != "" {
+		if err := json.Unmarshal(b, &m); err != nil {
+			logDebug("commandcode meta unmarshal %s: %v", meta, err)
+		} else if m.Title != "" {
 			return m.Title
 		}
 	}
-	fh, err := os.Open(filepath.Join(pdir, id+".checkpoints.jsonl"))
+	cp := filepath.Join(pdir, id+".checkpoints.jsonl")
+	fh, err := os.Open(cp)
 	if err != nil {
+		logDebug("commandcode checkpoints open %s: %v", cp, err)
 		return ""
 	}
 	defer fh.Close()
@@ -409,6 +501,9 @@ func ccTitle(pdir, id string) string {
 		if json.Unmarshal(sc.Bytes(), &e) == nil && e.Prompt != "" {
 			return e.Prompt
 		}
+	}
+	if err := sc.Err(); err != nil {
+		logDebug("commandcode checkpoints scan %s: %v", cp, err)
 	}
 	return ""
 }
@@ -462,15 +557,26 @@ func piSessionDir(agent string) string {
 // pi reads Pi sessions. The folder name encodes the working directory
 // lossily, so the header line supplies both the ID and the directory.
 func pi(home string, since time.Time, dir string) []sess {
-	files, _ := filepath.Glob(filepath.Join(piRoot(home), "*/*.jsonl"))
+	files, err := filepath.Glob(filepath.Join(piRoot(home), "*/*.jsonl"))
+	if err != nil {
+		logDebug("pi glob %s: %v", piRoot(home), err)
+	}
 	var out []sess
 	for _, f := range files {
 		fi, err := os.Stat(f)
-		if err != nil || fi.ModTime().Before(since) {
+		if err != nil {
+			logDebug("pi stat %s: %v", f, err)
+			continue
+		}
+		if fi.ModTime().Before(since) {
 			continue
 		}
 		id, cwd, name, ok := piInfo(f)
-		if !ok || (dir != "" && cwd != dir) {
+		if !ok {
+			logDebug("pi skipped unreadable session %s", f)
+			continue
+		}
+		if dir != "" && !sameDir(cwd, dir) {
 			continue
 		}
 		out = append(out, sess{"pi", id, cwd, name, "recent", fi.ModTime()})
@@ -484,6 +590,7 @@ func pi(home string, since time.Time, dir string) []sess {
 func piInfo(path string) (id, cwd, name string, ok bool) {
 	fh, err := os.Open(path)
 	if err != nil {
+		logDebug("pi open %s: %v", path, err)
 		return "", "", "", false
 	}
 	defer fh.Close()
@@ -544,6 +651,7 @@ func main() {
 	win := flag.Duration("since", 24*time.Hour, "include recent (non-registry) sessions newer than this")
 	here := flag.Bool("here", false, "all sessions (any age) started in the current directory")
 	ver := flag.Bool("version", false, "print the version and exit")
+	debug := flag.Bool("debug", false, "log skipped sessions and read errors to stderr")
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: seshr [-since 24h] [--here]   list sessions\n       seshr [--here] N     resume session N in its directory\n       seshr upgrade [-y]   upgrade to the latest release")
 	}
@@ -555,12 +663,18 @@ func main() {
 		return
 	}
 	flag.Parse()
+	debugEnabled = *debug
 	if *ver {
 		fmt.Println("seshr version", version)
 		return
 	}
+	if err := checkNArg(flag.NArg()); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	home, _ := os.UserHomeDir()
-	since := time.Now().Add(-*win)
+	windowStart := time.Now().Add(-*win)
+	since := windowStart
 	cwd, _ := os.Getwd()
 	var dir string
 	if *here {
@@ -570,7 +684,10 @@ func main() {
 	all = append(all, commandcode(home, since, dir)...)
 	all = append(all, pi(home, since, dir)...)
 	all = onlyDir(all, dir)
-	sort.Slice(all, func(i, j int) bool { return all[i].When.After(all[j].When) })
+	if *here {
+		all = applyHereState(all, windowStart)
+	}
+	sortSessions(all)
 
 	if flag.NArg() == 1 {
 		n, err := strconv.Atoi(flag.Arg(0))
@@ -593,8 +710,66 @@ func main() {
 	}
 
 	for i, s := range all {
-		fmt.Printf("%2d  %-11s %-7s %-5s %s  %s\n", i+1, s.Tool, s.State, ago(s.When), shortenDir(s.Dir, home), label(s))
+		fmt.Printf("%2d  %-11s %-7s %-5s %s  %s\n", i+1, s.Tool, s.State, ago(s.When), stripControl(shortenDir(s.Dir, home)), label(s))
 	}
+}
+
+func checkNArg(n int) error {
+	if n > 1 {
+		return errors.New("too many arguments")
+	}
+	return nil
+}
+
+// sortSessions orders newest first, breaking ties deterministically.
+func sortSessions(all []sess) {
+	sort.Slice(all, func(i, j int) bool {
+		a, b := all[i], all[j]
+		if !a.When.Equal(b.When) {
+			return a.When.After(b.When)
+		}
+		if a.Tool != b.Tool {
+			return a.Tool < b.Tool
+		}
+		if a.ID != b.ID {
+			return a.ID < b.ID
+		}
+		return a.Dir < b.Dir
+	})
+}
+
+// applyHereState marks recent sessions older than the configured window as old.
+func applyHereState(all []sess, windowStart time.Time) []sess {
+	for i := range all {
+		if all[i].State == "recent" && all[i].When.Before(windowStart) {
+			all[i].State = "old"
+		}
+	}
+	return all
+}
+
+// sameDir reports whether two paths name the same directory, following
+// symlinks when possible.
+func sameDir(a, b string) bool {
+	a = filepath.Clean(a)
+	b = filepath.Clean(b)
+	if ra, err := filepath.EvalSymlinks(a); err == nil {
+		a = ra
+	}
+	if rb, err := filepath.EvalSymlinks(b); err == nil {
+		b = rb
+	}
+	return a == b
+}
+
+// stripControl removes control runes from text shown in the terminal.
+func stripControl(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 // onlyDir keeps sessions started in dir, preserving order. An empty dir
@@ -606,7 +781,7 @@ func onlyDir(all []sess, dir string) []sess {
 	}
 	var out []sess
 	for _, s := range all {
-		if filepath.Clean(s.Dir) == dir {
+		if sameDir(s.Dir, dir) {
 			out = append(out, s)
 		}
 	}
@@ -629,12 +804,13 @@ func shortenDir(dir, home string) string {
 
 func label(s sess) string {
 	if s.Name == "" {
-		if r := []rune(s.ID); len(r) > 8 {
+		id := stripControl(s.ID)
+		if r := []rune(id); len(r) > 8 {
 			return string(r[:8])
 		}
-		return s.ID
+		return id
 	}
-	n := strings.Join(strings.Fields(s.Name), " ")
+	n := stripControl(strings.Join(strings.Fields(s.Name), " "))
 	if r := []rune(n); len(r) > 70 {
 		return string(r[:69]) + "…"
 	}
